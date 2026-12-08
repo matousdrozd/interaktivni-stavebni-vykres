@@ -315,4 +315,4 @@ def show_canvas():
 if full_width_canvas:
     show_canvas()
     col_map, col_panel = st.columns([0.01, 1.0])
-else
+else:
