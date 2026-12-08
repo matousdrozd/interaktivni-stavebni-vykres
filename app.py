@@ -237,7 +237,29 @@ pins_for_js = [
     for p in pins
 ]
 
-b64, img_w, img_h = get_image_base64_and_size(active_drawing["image_path"])
+img_path = active_drawing["image_path"]
+if not img_path or not os.path.exists(img_path):
+    pdf_fallback = None
+    if os.path.isdir("sample_data"):
+        for fn in os.listdir("sample_data"):
+            if fn.lower().endswith(".pdf"):
+                pdf_fallback = os.path.join("sample_data", fn)
+                break
+
+    if pdf_fallback and os.path.exists(pdf_fallback):
+        with open(pdf_fallback, "rb") as f:
+            rebuilt_path, rw, rh = convert_pdf_or_image(f.read(), os.path.basename(pdf_fallback))
+        conn.execute(
+            "UPDATE drawings SET image_path = ?, width = ?, height = ? WHERE id = ?",
+            (rebuilt_path, rw, rh, active_drawing["id"]),
+        )
+        conn.commit()
+        img_path = rebuilt_path
+    else:
+        st.warning("Obrázek výkresu nebyl na disku nalezen. Nahraj výkres znovu v levém panelu.")
+        st.stop()
+
+b64, img_w, img_h = get_image_base64_and_size(img_path)
 
 
 def show_canvas():
