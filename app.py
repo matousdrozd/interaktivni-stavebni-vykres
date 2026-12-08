@@ -316,3 +316,224 @@ if full_width_canvas:
     show_canvas()
     col_map, col_panel = st.columns([0.01, 1.0])
 else:
+    col_map, col_panel = st.columns([1.35, 1.0], gap="large")
+    with col_map:
+        show_canvas()
+
+with col_panel:
+    # --- FORMULÁŘ PRO NOVÝ BOD PO DVOJKLIKU ---
+    if "new_pin_rel" in st.session_state:
+        nx, ny = st.session_state["new_pin_rel"]
+        default_num = int(st.session_state.get("suggested_pin_num", get_next_pin_number(active_drawing["id"])))
+        with st.container(border=True):
+            st.subheader(f"📍 Nový kontrolní bod ({nx*100:.2f} %, {ny*100:.2f} %)")
+            with st.form("create_pin_form"):
+                p_num = st.number_input("Číslo bodu", min_value=1, max_value=999, value=default_num, step=1)
+                p_title = st.text_input("Název prvku / místnosti", placeholder="Např. Rozvaděč R1 – chodba 1.0.1")
+                p_prof = st.selectbox("Profese / subdodávka", PROFESE_OPTIONS)
+                p_status = st.selectbox("Status (Fáze 1)", list(STATUS_COLORS.keys()))
+                p_comment = st.text_area("Komentář subdodavatele", height=70)
+                c1, c2 = st.columns(2)
+                submitted = c1.form_submit_button("✅ Založit bod", use_container_width=True)
+                cancelled = c2.form_submit_button("❌ Zrušit", use_container_width=True)
+
+                if submitted and p_title.strip():
+                    conn.execute(
+                        """
+                        INSERT INTO pins (
+                            drawing_id, pin_number, x_rel, y_rel, title, profese, status, sub_comment
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (active_drawing["id"], int(p_num), nx, ny, p_title.strip(), p_prof, p_status, p_comment),
+                    )
+                    conn.commit()
+                    del st.session_state["new_pin_rel"]
+                    st.rerun()
+                elif cancelled:
+                    del st.session_state["new_pin_rel"]
+                    st.rerun()
+
+    # --- DETAIL EXISTUJÍCÍHO BODU ---
+    if not pins:
+        st.info("Žádný bod neodpovídá filtrům, nebo udělej dvojklik do výkresu a přidej nový kontrolní bod.")
+    else:
+        pin_labels = [
+            f"Bod #{p['pin_number']} | {p['title']} [{p['profese']} | {p['status'].upper()}]" for p in pins
+        ]
+        if not full_width_canvas:
+            sel_idx = st.selectbox("Vybraný kontrolní prvek", range(len(pins)), format_func=lambda i: pin_labels[i])
+        pin = pins[sel_idx]
+
+        pin_photos = conn.execute(
+            "SELECT * FROM photos WHERE pin_id = ? ORDER BY id DESC", (pin["id"],)
+        ).fetchall()
+        photo_count = len(pin_photos)
+
+        visual_pct = 55
+        first_ph_path = resolve_media_path(pin_photos[0]["orig_path"]) if photo_count > 0 else None
+        if first_ph_path:
+            cv_info = analyze_construction_photo(
+                first_ph_path,
+                profese=pin["profese"] or "",
+                title=pin["title"] or "",
+                work_report=pin["work_report"] or "",
+            )
+            visual_pct = int(cv_info.get("visual_pct", 55))
+
+        ml_pct = st.session_state.ml_estimator.estimate_completion(
+            pin["profese"],
+            pin["status"],
+            pin["progress_pct"],
+            pin["modification_req"] or "",
+            photo_count,
+            visual_pct=visual_pct,
+        )
+
+        st.info(
+            f"🤖 **AI / ML Odhad zhotovení prvku:** **{ml_pct} %** "
+            f"(hlášeno v kartě: {pin['progress_pct'] or 0} % | fotek: {photo_count})"
+        )
+
+        with st.expander("🗑️ Smazat tento kontrolní bod", expanded=False):
+            st.warning(f"Chystáš se trvale smazat **Bod #{pin['pin_number']} – {pin['title']}**.")
+            confirm_del = st.checkbox("Potvrzuji, že chci tento bod smazat", key=f"conf_del_{pin['id']}")
+            if st.button("🗑️ Trvale smazat bod", type="primary", disabled=not confirm_del, key=f"btn_del_{pin['id']}"):
+                delete_pin(pin["id"])
+                st.success("Kontrolní bod byl smazán.")
+                st.rerun()
+
+        tab1, tab2, tab3 = st.tabs([
+            "1️⃣ Fáze 1: Subdodávky",
+            "2️⃣ Fáze 2: Provádění",
+            "📸 Fotodokumentace & AI rozbor",
+        ])
+
+        with tab1:
+            with st.form(f"phase1_{pin['id']}"):
+                f1_num = st.number_input("Číslo bodu", min_value=1, max_value=999, value=int(pin["pin_number"]), step=1)
+                f1_title = st.text_input("Název prvku / bodu", value=pin["title"])
+                f1_prof = st.selectbox(
+                    "Profese / subdodávka",
+                    PROFESE_OPTIONS,
+                    index=PROFESE_OPTIONS.index(pin["profese"]) if pin["profese"] in PROFESE_OPTIONS else 0,
+                )
+                f1_status = st.selectbox(
+                    "Status vyjádření",
+                    list(STATUS_COLORS.keys()),
+                    index=list(STATUS_COLORS.keys()).index(pin["status"]),
+                )
+                f1_comment = st.text_area("Komentář subdodavatele", value=pin["sub_comment"] or "", height=80)
+                f1_deadline = st.text_input("Navržený termín", value=pin["proposed_deadline"] or "2026-12-22")
+                f1_mod = st.text_area("Požadavek na úpravu projektu / stavby", value=pin["modification_req"] or "", height=70)
+
+                if st.form_submit_button("💾 Uložit Fázi 1", use_container_width=True):
+                    conn.execute(
+                        """
+                        UPDATE pins
+                        SET pin_number=?, title=?, profese=?, status=?, sub_comment=?, proposed_deadline=?, modification_req=?
+                        WHERE id=?
+                        """,
+                        (int(f1_num), f1_title.strip(), f1_prof, f1_status, f1_comment, f1_deadline, f1_mod, pin["id"]),
+                    )
+                    conn.commit()
+                    st.success("Fáze 1 aktualizována.")
+                    st.rerun()
+
+        with tab2:
+            with st.form(f"phase2_{pin['id']}"):
+                f2_pct = st.slider("Manuálně hlášené procento dokončení (%)", 0, 100, int(pin["progress_pct"] or 0))
+                f2_report = st.text_area("Popis provedených prací", value=pin["work_report"] or "", height=90)
+                f2_extra = st.text_area("Další doplňující informace / poznámky ze stavby", value=pin["extra_notes"] or "", height=80)
+
+                if st.form_submit_button("💾 Uložit Fázi 2", use_container_width=True):
+                    conn.execute(
+                        """
+                        UPDATE pins SET progress_pct=?, work_report=?, extra_notes=?
+                        WHERE id=?
+                        """,
+                        (f2_pct, f2_report, f2_extra, pin["id"]),
+                    )
+                    conn.commit()
+                    st.success("Průběh provádění uložen.")
+                    st.rerun()
+
+        with tab3:
+            new_photo = st.file_uploader(
+                "Nahrát fotografii ze stavby (automaticky spustí AI rozbor)",
+                type=["jpg", "jpeg", "png"],
+                key=f"up_{pin['id']}",
+            )
+            if new_photo and st.button("🚀 Nahrát a analyzovat", key=f"btn_up_{pin['id']}", use_container_width=True):
+                raw_tmp = os.path.join(UPLOAD_DIR, f"tmp_{pin['id']}_{new_photo.name}")
+                save_path = os.path.join(UPLOAD_DIR, f"pin{pin['id']}_{new_photo.name}")
+                with open(raw_tmp, "wb") as f:
+                    f.write(new_photo.read())
+                normalize_and_copy_photo(raw_tmp, save_path)
+                if os.path.exists(raw_tmp) and raw_tmp != save_path:
+                    try:
+                        os.remove(raw_tmp)
+                    except OSError:
+                        pass
+
+                with st.spinner("Probíhá AI rozbor fotografie..."):
+                    cv_out = analyze_construction_photo(
+                        save_path,
+                        profese=pin["profese"] or "",
+                        title=pin["title"] or "",
+                        work_report=pin["work_report"] or "",
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO photos (pin_id, orig_path, annotated_path, cv_summary)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (pin["id"], save_path, None, cv_out["summary"]),
+                )
+                conn.commit()
+                st.success("Fotografie analyzována a uložena.")
+                st.rerun()
+
+            if not pin_photos:
+                st.caption("Zatím u tohoto bodu není žádná fotografie.")
+
+            for idx, ph in enumerate(pin_photos):
+                ph_path = resolve_media_path(ph["orig_path"])
+                st.markdown(f"**AI rozbor snímku:** {ph['cv_summary']}")
+                if ph_path:
+                    st.image(ph_path, caption="Fotografie ze stavby", use_container_width=True)
+
+                b_rot_l, b_rot_r, b_del = st.columns([1, 1, 1.4])
+                if b_rot_l.button("↺ Otočit -90°", key=f"rot_l_{pin['id']}_{ph['id']}_{idx}", use_container_width=True):
+                    rotate_photo(ph["id"], -90)
+                    upd_path = resolve_media_path(ph["orig_path"])
+                    if upd_path:
+                        cv_upd = analyze_construction_photo(
+                            upd_path,
+                            profese=pin["profese"] or "",
+                            title=pin["title"] or "",
+                            work_report=pin["work_report"] or "",
+                        )
+                        conn.execute("UPDATE photos SET cv_summary = ? WHERE id = ?", (cv_upd["summary"], ph["id"]))
+                        conn.commit()
+                    st.rerun()
+
+                if b_rot_r.button("↻ Otočit +90°", key=f"rot_r_{pin['id']}_{ph['id']}_{idx}", use_container_width=True):
+                    rotate_photo(ph["id"], 90)
+                    upd_path = resolve_media_path(ph["orig_path"])
+                    if upd_path:
+                        cv_upd = analyze_construction_photo(
+                            upd_path,
+                            profese=pin["profese"] or "",
+                            title=pin["title"] or "",
+                            work_report=pin["work_report"] or "",
+                        )
+                        conn.execute("UPDATE photos SET cv_summary = ? WHERE id = ?", (cv_upd["summary"], ph["id"]))
+                        conn.commit()
+                    st.rerun()
+
+                if b_del.button("🗑️ Smazat", key=f"del_ph_{pin['id']}_{ph['id']}_{idx}", use_container_width=True):
+                    delete_photo(ph["id"])
+                    st.rerun()
+                st.divider()
+
+conn.close()
