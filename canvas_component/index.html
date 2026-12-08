@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #111827;
+      color: #f9fafb;
+      user-select: none;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      background: #1f2937;
+      border-bottom: 1px solid #374151;
+    }
+    button {
+      background: #374151;
+      color: #f9fafb;
+      border: 1px solid #4b5563;
+      border-radius: 6px;
+      padding: 5px 10px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    button:hover {
+      background: #4b5563;
+    }
+    .badge {
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: #111827;
+      border: 1px solid #374151;
+    }
+    .hint {
+      font-size: 12px;
+      color: #d1d5db;
+      margin-left: auto;
+    }
+    #wrap {
+      position: relative;
+      width: 100%;
+      height: 580px;
+      overflow: hidden;
+      background: #0f172a;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+    canvas:active {
+      cursor: grabbing;
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <button id="zoomIn" type="button">+</button>
+    <button id="zoomOut" type="button">−</button>
+    <button id="zoomReset" type="button">100% / Reset</button>
+    <span class="badge" id="zoomLabel">Zoom: 100%</span>
+    <span class="badge" id="modeBadge"></span>
+    <span class="hint">Kolečko: zoom | Tažení: posun výkresu / bodu | Dvojklik: nový bod</span>
+  </div>
+  <div id="wrap">
+    <canvas id="c"></canvas>
+  </div>
+
+  <script>
+    function sendToStreamlit(type, data = {}) {
+      window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: type,
+        ...data
+      }, "*");
+    }
+
+    const wrap = document.getElementById("wrap");
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("2d");
+    const zoomLabel = document.getElementById("zoomLabel");
+    const modeBadge = document.getElementById("modeBadge");
+
+    let IMG_W = 1000;
+    let IMG_H = 700;
+    let PINS = [];
+    let SELECTED_ID = null;
+    let ALLOW_ADD = true;
+    let MOVE_PINS_MODE = false;
+    let img = new Image();
+    let imgLoaded = false;
+
+    let scale = 1.0;
+    let offsetX = 0;
+    let offsetY = 0;
+    let initializedView = false;
+
+    let isDraggingMap = false;
+    let draggedPin = null;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let eventCounter = 0;
+
+    function fitToScreen() {
+      const rect = wrap.getBoundingClientRect();
+      canvas.width = Math.max(200, rect.width);
+      canvas.height = Math.max(200, rect.height);
+      const pad = 16;
+      const sx = (canvas.width - pad * 2) / IMG_W;
+      const sy = (canvas.height - pad * 2) / IMG_H;
+      scale = Math.max(0.1, Math.min(sx, sy));
+      offsetX = (canvas.width - IMG_W * scale) / 2;
+      offsetY = (canvas.height - IMG_H * scale) / 2;
+      initializedView = true;
+      draw();
+      sendToStreamlit("streamlit:setFrameHeight", { height: canvas.height + 52 });
+    }
+
+    function setZoomAt(newScale, screenX, screenY) {
+      newScale = Math.max(0.15, Math.min(12.0, newScale));
+      const worldX = (screenX - offsetX) / scale;
+      const worldY = (screenY - offsetY) / scale;
+      scale = newScale;
+      offsetX = screenX - worldX * scale;
+      offsetY = screenY - worldY * scale;
+      draw();
+    }
+
+    function getMarkerScale() {
+      return Math.max(0.75, Math.min(1.65, 1 / Math.sqrt(scale)));
+    }
+
+    function findPinAtScreen(sx, sy) {
+      const wx = (sx - offsetX) / scale;
+      const wy = (sy - offsetY) / scale;
+      const hitRadius = 24 * getMarkerScale();
+      for (let i = PINS.length - 1; i >= 0; i--) {
+        const p = PINS[i];
+        const px = p.x_rel * IMG_W;
+        const py = p.y_rel * IMG_H;
+        if (Math.hypot(wx - px, wy - py) <= hitRadius) {
+          return p;
+        }
+      }
+      return null;
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.translate(offsetX, offsetY);
+      ctx.scale(scale, scale);
+
+      if (imgLoaded && img.naturalWidth > 0) {
+        ctx.drawImage(img, 0, 0, IMG_W, IMG_H);
+      }
+
+      const markerScale = getMarkerScale();
+      PINS.forEach((p) => {
+        const px = p.x_rel * IMG_W;
+        const py = p.y_rel * IMG_H;
+        const isSelected = (SELECTED_ID !== null && p.id === SELECTED_ID) || (draggedPin && draggedPin.id === p.id);
+        const r = (isSelected ? 24 : 20) * markerScale;
+
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fillStyle = p.color || "#ef4444";
+        ctx.fill();
+        ctx.lineWidth = (isSelected ? 4.5 : 3) * markerScale;
+        ctx.strokeStyle = isSelected ? "#fef08a" : "#ffffff";
+        ctx.stroke();
+
+        const numStr = String(p.pin_number);
+        const fontSize = Math.round((numStr.length >= 2 ? 14 : 16) * markerScale);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = `bold ${fontSize}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(numStr, px, py + 0.5);
+      });
+
+      ctx.restore();
+      zoomLabel.innerText = `Zoom: ${Math.round(scale * 100)}%`;
+    }
+
+    document.getElementById("zoomIn").addEventListener("click", () => {
+      setZoomAt(scale * 1.3, canvas.width / 2, canvas.height / 2);
+    });
+    document.getElementById("zoomOut").addEventListener("click", () => {
+      setZoomAt(scale / 1.3, canvas.width / 2, canvas.height / 2);
+    });
+    document.getElementById("zoomReset").addEventListener("click", fitToScreen);
+
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+      setZoomAt(scale * factor, mx, my);
+    }, { passive: false });
+
+    canvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+
+      if (MOVE_PINS_MODE) {
+        const hit = findPinAtScreen(sx, sy);
+        if (hit) {
+          draggedPin = hit;
+          canvas.style.cursor = "move";
+          draw();
+          return;
+        }
+      }
+
+      isDraggingMap = true;
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (draggedPin) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        const wx = Math.max(0, Math.min(IMG_W, (sx - offsetX) / scale));
+        const wy = Math.max(0, Math.min(IMG_H, (sy - offsetY) / scale));
+        draggedPin.x_rel = Number((wx / IMG_W).toFixed(4));
+        draggedPin.y_rel = Number((wy / IMG_H).toFixed(4));
+        draw();
+        return;
+      }
+
+      if (!isDraggingMap) return;
+      const dx = e.clientX - dragStartX;
+      const dy = e.clientY - dragStartY;
+      offsetX += dx;
+      offsetY += dy;
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      draw();
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (draggedPin) {
+        const moved = draggedPin;
+        draggedPin = null;
+        canvas.style.cursor = "grab";
+        eventCounter += 1;
+        sendToStreamlit("streamlit:setComponentValue", {
+          value: {
+            action: "move",
+            pin_id: moved.id,
+            x_rel: moved.x_rel,
+            y_rel: moved.y_rel,
+            nonce: eventCounter
+          }
+        });
+        draw();
+      }
+      isDraggingMap = false;
+    });
+
+    canvas.addEventListener("dblclick", (e) => {
+      if (!ALLOW_ADD) return;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const wx = (sx - offsetX) / scale;
+      const wy = (sy - offsetY) / scale;
+
+      if (wx >= 0 && wx <= IMG_W && wy >= 0 && wy <= IMG_H) {
+        const xRel = Number((wx / IMG_W).toFixed(4));
+        const yRel = Number((wy / IMG_H).toFixed(4));
+        eventCounter += 1;
+        sendToStreamlit("streamlit:setComponentValue", {
+          value: {
+            action: "add",
+            x_rel: xRel,
+            y_rel: yRel,
+            nonce: eventCounter
+          }
+        });
+      }
+    });
+
+    window.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (!msg || msg.type !== "streamlit:render") return;
+      const args = msg.args || {};
+
+      const prevH = args.height_px || 580;
+      wrap.style.height = `${prevH - 52}px`;
+
+      IMG_W = args.img_w || IMG_W;
+      IMG_H = args.img_h || IMG_H;
+      PINS = args.pins || [];
+      SELECTED_ID = args.selected_id ?? null;
+      ALLOW_ADD = Boolean(args.allow_add);
+      MOVE_PINS_MODE = Boolean(args.move_pins_mode);
+
+      if (MOVE_PINS_MODE) {
+        modeBadge.innerText = "Režim: Přetahuj body myší";
+        modeBadge.style.borderColor = "#f59e0b";
+      } else if (ALLOW_ADD) {
+        modeBadge.innerText = "Režim: Dvojklik = nový bod";
+        modeBadge.style.borderColor = "#22c55e";
+      } else {
+        modeBadge.innerText = "Režim: Posun a zoom";
+        modeBadge.style.borderColor = "#60a5fa";
+      }
+
+      const newSrc = args.img_b64 ? `data:image/png;base64,${args.img_b64}` : "";
+      if (newSrc && img.src !== newSrc) {
+        imgLoaded = false;
+        initializedView = false;
+        img.onload = () => {
+          imgLoaded = true;
+          fitToScreen();
+        };
+        img.src = newSrc;
+      } else if (!initializedView) {
+        fitToScreen();
+      } else {
+        draw();
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      const rect = wrap.getBoundingClientRect();
+      canvas.width = Math.max(200, rect.width);
+      canvas.height = Math.max(200, rect.height);
+      draw();
+    });
+
+    sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+  </script>
+</body>
+</html>
